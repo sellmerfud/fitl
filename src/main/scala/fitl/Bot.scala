@@ -5165,18 +5165,16 @@ object Bot {
     def governActivity(params: Params): Boolean = {
       val kate        = momentumInPlay(Mo_TyphoonKate)
       val mandates1   = capabilityInPlay(MandateOfHeaven_Shaded)
-      val maxGovern   = if (params.maxSpaces.nonEmpty) params.maxSpaces.get
-                        else if (kate || mandates1) 1 else 2
-      var governSpaces = List.empty[GovernSpace]
-                        
-      def alreadyPicked(sp: Space) = governSpaces exists (_.sp.name == sp.name)
-      
+      val maxGovern   = if (params.maxSpaces.nonEmpty)
+        params.maxSpaces.get
+      else if (kate || mandates1)
+        1
+      else
+        2
       val prohibited = (sp: Space) =>
         !params.spaceAllowed(sp.name) ||
         trainingSpaces(sp.name) ||
-        alreadyPicked(sp) ||
         sp.name == Saigon
-        
       
       val isAidCandidate = (sp: Space) =>
         !prohibited(sp)   &&
@@ -5188,110 +5186,97 @@ object Bot {
         isAidCandidate(sp) &&
         sp.pieces.totalOf(ARVNCubes) > sp.pieces.totalOf(USTroops)
 
-      val isCandidate = (sp: Space) => isAidCandidate(sp) || isPatronageCandidate(sp)
-      
-      def getCandidates = (game.nonLocSpaces filter isCandidate) map (sp => GovernSpace(sp, isPatronageCandidate(sp)))
-      
-      // In order to implement the Mandate of Heaven Unshaded capability
-      // we must first pick our spaces, then determine which space will
-      // use the capability
-
-      // First pick our spaces
-      for (i <- 1 to maxGovern) {
-        val candidates = getCandidates
-        if (candidates.nonEmpty) {
-          governSpaces = governSpaces :+ pickSpaceGovern(candidates)
-        }
+      // Order by most population, then by level of support
+      val PatronageOrdering: Ordering[Space] = new Ordering[Space] {
+        def compare(x: Space, y: Space) =
+          if (x.population !=  y.population)
+            y.population - x.population
+          else
+            y.support.value - x.support.value
       }
+      val AidOrdering: Ordering[Space] = Ordering.by { space: Space => space.population }
 
-      case class GovernAction(name: String, addPatronage: Boolean)
-
-      // Bot will only increase US Aid if aid is currently at zero and
-      // the space will not add at least 2 patronage.  So there will only
-      // be a maximum of one Aid action UNLESS all of the canidate spaces
-      // are not valid spaces for inceasing patronage.
-      def getGovernActions(): List[GovernAction] = {
-        if ((governSpaces exists (_.patronageOK)) == false) {
-          //  No spaces have more ARNV cubes than US troops so just add aid
-          governSpaces map (entry => GovernAction(entry.sp.name, addPatronage = false))
-        }
-        else if (game.usAid > 0) {
-          //  Add patronage in each space unless there less ARVN cubes than US cubes
-          governSpaces map (entry => GovernAction(entry.sp.name, addPatronage = entry.patronageOK))
-        }
-        else {
-          //  US Aid is at zero so we try to Add Aid but do not cannaballize a space that would
-          //  add 2 or more patronage.
-          val forcePatronage = (entry: GovernSpace) => entry.patronageOK && entry.sp.population > 1
-          
-          val patronageOnly = governSpaces forall forcePatronage
-          
-          if (governSpaces forall forcePatronage)
-            governSpaces map (entry => GovernAction(entry.sp.name, addPatronage = true))
-          else {
-            // For adding Aid, first pick a space that cannot add patronage.
-            // If that does not exist then pick one that will only add 1
-            val noPatronage  = governSpaces filterNot (_.patronageOK)
-            val aidSpace     =  (noPatronage ::: (governSpaces filter (_.sp.population == 1))).head
-            val otherSpaces  = governSpaces filter (entry => entry.sp.name != aidSpace.sp.name)
-            val aidAction    = GovernAction(aidSpace.sp.name, addPatronage = false)
-            val otherActions = otherSpaces map (entry => GovernAction(entry.sp.name, addPatronage = entry.patronageOK))
-            aidAction :: otherActions
+      val (patronageSpaces: List[Space], aidSpace: Option[Space]) = {
+        var aidAvail = game.usAid
+        val patronageCandidates = game.nonLocSpaces
+          .filter(isPatronageCandidate)
+          .sorted(PatronageOrdering)
+          .take(maxGovern)
+          .takeWhile { sp =>
+            if (aidAvail >= sp.population) {
+              aidAvail = aidAvail - sp.population
+              true
+            }
+            else
+              false
           }
-        }
-      }
 
-      if (governSpaces.nonEmpty) {
-        val governActions = getGovernActions()
-        val mandateSpace  = if (capabilityInPlay(MandateOfHeaven_Unshaded)) {
-          val patronageSpaces = governActions filter (_.addPatronage)
-          patronageSpaces.sortBy(x => game.getSpace(x.name).support.value).map(_.name).headOption
+        val patronageTotal = patronageCandidates
+          .map(_.population)
+          .sum
+
+        // If we cannot first convert at least 2 aid to patronage the we abandon
+        // the govern activity.
+        // If aid is exactly equal to 2 and we can extract it in a single space,
+        // the use any second govern space to add aid.
+        if (patronageTotal < 2)
+          (Nil, None)
+        else if (game.usAid == 2 && patronageTotal == 2 && patronageCandidates.size == 1 && maxGovern > 1) {
+          val patronageSpace = patronageCandidates.head
+          val aidCandidate = game.nonLocSpaces
+            .filter(sp => isAidCandidate(sp) && sp.name != patronageSpace.name)
+            .sorted(AidOrdering)
+            .headOption
+          (patronageSpace::Nil, aidCandidate)
         }
         else
-          None
+          (patronageCandidates, None)
+      }
 
+      if (patronageSpaces.nonEmpty) {        
         if (!params.event)
           logSAChoice(ARVN, Govern)
-
-        for (GovernAction(name, addPatronage) <- governActions) {
-          val sp = game.getSpace(name)
-
+          
+        var firstSpace = true
+        // Govern to convert aid to patronage
+        for (sp <- patronageSpaces) {
           log(s"\nARVN Governs in ${sp.name} (population: ${sp.population})")
           log(separator())
 
           loggingPointsChanges {
-            if (addPatronage) {
-              val num = (game.usAid min sp.population)
-
-              log("Transfer population value from Aid to Patronage")
-              decreaseUsAid(num)
-              increasePatronage(num)
-              mandateSpace match {
-                case Some(mandate) if mandate == name =>
-                  log(s"No shift in support. Using [$MandateOfHeaven_Unshaded]", Color.Event)
-                case _ =>
-                  decreaseSupport(sp.name, 1)
-              }
-            }
-            else {
-              log("Add 3 times population value to Aid")
-              increaseUsAid(sp.population * 3)
-            }
+            val num = sp.population
+            log("Transfer population value from Aid to Patronage")
+            decreaseUsAid(num)
+            increasePatronage(num)
+            if (capabilityInPlay(MandateOfHeaven_Unshaded) && firstSpace)            
+              log(s"No shift in support. Using [$MandateOfHeaven_Unshaded]", Color.Event)
+            else
+              decreaseSupport(sp.name, 1)
           }
           pause()
         }
-        
+
+        // Govern to add aid if necessary
+        for (sp <- aidSpace) {
+          log(s"\nARVN Governs in ${sp.name} (population: ${sp.population})")
+          log(separator())
+          loggingPointsChanges {
+            log("Add 3 times population value to Aid")
+            increaseUsAid(sp.population * 3)
+          }
+          pause()
+        }
+
         //  Young turks always applies if in play
         if (isRVNLeader(RVN_Leader_YoungTurks)) {
           log(s"$RVN_Leader_YoungTurks leader effect triggers", Color.Event)
           increasePatronage(2)
         }
-        
         logEndSA(ARVN, Govern)
-        true
+        true  // Govern carried out
       }
       else
-        false
+        false  // Govern abandoned
     }
 
     //  -------------------------------------------------------------
